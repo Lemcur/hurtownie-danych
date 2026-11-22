@@ -1,0 +1,241 @@
+@startuml order_api_current
+' Diagram 1: order-api database as it is today (only the main tables)
+' Solid lines  = real ids / FKs inside the order-api database
+' Dotted lines = string natural keys pointing into another service (no FK)
+
+title order-api today: orders and the tables around them
+
+hide circle
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam linetype polyline
+skinparam nodesep 60
+skinparam ranksep 70
+skinparam entity {
+  BackgroundColor #FFFFFF
+  BorderColor #555555
+}
+skinparam package {
+  BorderColor #888888
+  FontStyle bold
+}
+
+package "order-api database" as oapi #F7F9FC {
+
+  entity "orders" as orders #FFF2CC {
+    * id : bigint <<PK>>
+    --
+    * account_number : string  (-> customer-account-api)
+    * underlying_symbol : string  (-> instruments service)
+    * underlying_instrument_type : string
+    * order_type : string  (Limit, Market, Stop...)
+    * time_in_force : string  (Day, GTC, GTD, Ext, IOC...)
+    * status : string  (Received ... Filled, Cancelled)
+    price : decimal
+    price_effect : string  (Debit / Credit)
+    size : decimal
+    cancelled_size : decimal
+    value : decimal  (dollar-based orders)
+    commission : decimal
+    source : string  (client that submitted it)
+    order_router_id : bigint <<FK>>
+    destination_venue_name : string
+    complex_order_id : bigint <<FK>>
+    replaces_order_id : bigint <<FK>>
+    replacing_order_id : bigint <<FK>>
+    preflight_reject : boolean
+    reject_reason : text
+    --
+    created_at : datetime  (received)
+    routable_at : datetime
+    in_flight_at : datetime
+    live_at : datetime
+    terminal_at : datetime
+    effective_trade_date : date
+  }
+
+  entity "order_legs" as order_legs {
+    * id : bigint <<PK>>
+    --
+    * order_id : bigint <<FK>>
+    * symbol : string  (the actual contract)
+    * instrument_type : string
+    * action : string  (Buy to Open, Sell to Close...)
+    quantity : decimal
+    remaining_quantity : decimal
+  }
+
+  entity "order_fill_legs" as order_fill_legs {
+    * id : bigint <<PK>>
+    --
+    * order_leg_id : bigint <<FK>>
+    * quantity : decimal
+    * fill_price : decimal
+    * exchange : string  (where it printed)
+    destination_venue_name : string
+    * filled_at : datetime
+    trading_date : date
+  }
+
+  entity "order_events" as order_events {
+    * id : bigint <<PK>>
+    --
+    * order_id : bigint <<FK>>
+    * event_name : string
+    occurred_at : datetime
+  }
+
+  entity "routed_orders" as routed_orders {
+    * id : bigint <<PK>>
+    --
+    * order_id : bigint <<FK>>
+    destination_venue : string
+    * status : string
+  }
+
+  entity "complex_orders" as complex_orders {
+    * id : bigint <<PK>>
+    --
+    * type : string  (OTO, OCO, OTOCO, PAIRS, BLAST)
+    * account_number : string
+  }
+
+  entity "order_routers" as order_routers #E2F0D9 {
+    * id : bigint <<PK>>
+    --
+    * name : string
+    destination_venue_id : bigint <<FK>>
+    data_center_id : bigint <<FK>>
+    * enabled : boolean
+    * equity : boolean
+    * equity_option : boolean
+    * future : boolean
+    * future_option : boolean
+    cryptocurrency : boolean
+  }
+
+  entity "destination_venues" as destination_venues #E2F0D9 {
+    * id : bigint <<PK>>
+    --
+    * name : string
+    venue_type : string  (Equity, Future, Crypto)
+    equities_mpid : string
+    options_mpid : string
+    * extended_hours : boolean
+  }
+
+  entity "destination_venue_rules" as destination_venue_rules #E2F0D9 {
+    * destination_venue_id : bigint <<FK>>
+    --
+    leg_count_weights : json
+    order_size_weights : json
+    * equity_weight : integer
+    * market_orders_enabled : boolean
+    ..one flag per order type / TIF..
+  }
+
+  entity "data_centers" as data_centers #E2F0D9 {
+    * id : bigint <<PK>>
+    --
+    * name : string  (CH2, NY5)
+  }
+}
+
+package "customer-account-api" as caapi #FCEFEF {
+  entity "account" as account {
+    * account_number : string <<PK>>
+    --
+    account_type_name : string
+    margin_or_cash : string
+    day_trader_status : string
+  }
+
+  entity "customer" as customer {
+    * id : bigint <<PK>>
+    --
+    citizenship_country : string
+    address.state_region : string
+  }
+}
+
+package "instruments service" as instsvc #EEF5FB {
+  entity "instrument" as instrument {
+    * symbol : string <<PK>>
+    --
+    instrument_type : string
+    listed_market : string
+    is_etf : boolean
+  }
+}
+
+package "account-positions-api" as apapi #F3EEF8 {
+  entity "account_balance_snapshots" as account_balance_snapshots {
+    * account_number : string
+    * currency : string  (CAD, EUR, GBP, USD)
+    * snapshot_date : date
+    * time_of_day : string  (BOD / EOD)
+    --
+    net_liquidating_value : decimal
+    cash_balance : decimal
+    equity_buying_power : decimal
+    derivative_buying_power : decimal
+    ..no purge found: history available..
+  }
+
+  entity "position_snapshots" as position_snapshots {
+    * account_number : string
+    * snapshot_date : date
+    * time_of_day : string  (BOD / EOD / intraday)
+    * symbol : string
+    * instrument_type : string
+    --
+    * underlying_symbol : string
+    quantity : decimal  (unsigned)
+    quantity_direction : string  (Long / Short)
+    average_open_price : decimal
+    mark : decimal  (price x qty x multiplier)
+    mark_price : decimal
+    multiplier : integer
+    delta / gamma / theta / vega : decimal  (position-level)
+    ..purged after ~2 weeks..
+  }
+
+  note bottom of position_snapshots
+    Live tables also exist (current_positions,
+    account_balances); they are overwritten in place.
+  end note
+}
+
+' --- relationships inside order-api ---
+orders ||--|{ order_legs : "has 1..n"
+order_legs ||--o{ order_fill_legs : "filled by 0..n"
+orders ||--o{ order_events : "lifecycle log"
+orders ||--o{ routed_orders : "sent to venue"
+complex_orders |o--o{ orders : "groups OTO/OCO/OTOCO"
+orders |o--o| orders : "replaces (edit)"
+order_routers |o--o{ orders : "carries"
+destination_venues ||--o{ order_routers : "reached via"
+destination_venues ||--o| destination_venue_rules : "eligibility + weights"
+data_centers |o--o{ order_routers : "hosts"
+
+' --- cross-service links (string keys, no FK) ---
+account ||..o{ orders : "account_number"
+customer }o..o{ account : "owns / authorised on"
+account ||..o{ account_balance_snapshots : "account_number"
+account ||..o{ position_snapshots : "account_number"
+instrument ||..o{ position_snapshots : "symbol"
+instrument ||..o{ orders : "underlying_symbol"
+instrument ||..o{ order_legs : "symbol"
+
+legend right
+  |= Colour |= Meaning |
+  |<#FFF2CC>| the order ticket |
+  |<#E2F0D9>| routing reference data |
+  |<#FCEFEF>| lives in customer-account-api |
+  |<#EEF5FB>| lives in instruments service |
+  |<#F3EEF8>| lives in account-positions-api |
+  solid line = FK / id in order-api
+  dotted line = natural key across services (no FK)
+endlegend
+
+@enduml

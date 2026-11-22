@@ -1,0 +1,295 @@
+@startuml warehouse_star_schema
+' Diagram 2: proposed Kimball star schema for orders
+' fact_order = core (accumulating snapshot, 1 row per order)
+' fact_start_of_day_balance_snapshot  = periodic snapshot, 1 row per account per trade date (phase 2)
+' fact_start_of_day_position_snapshot = periodic snapshot, 1 row per account per contract per trade date (phase 2)
+' fact_fill  = optional phase 3 (transaction fact, 1 row per execution)
+' Both facts share the same conformed dimensions.
+
+title Orders data warehouse: proposed star schema
+
+hide circle
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam linetype polyline
+skinparam nodesep 50
+skinparam ranksep 80
+skinparam entity {
+  BorderColor #555555
+}
+
+' ===================== FACTS =====================
+
+entity "fact_order" as fact_order <<accumulating snapshot>> #FFE699 {
+  * order_id : bigint <<PK>>  (degenerate dim, orders.id)
+  --
+  * placed_date_key : int <<FK>>
+  * trade_date_key : int <<FK>>  (effective_trade_date)
+  * terminal_date_key : int <<FK>>
+  * placed_time_key : int <<FK>>
+  * account_key : int <<FK>>
+  * customer_key : int <<FK>>
+  * underlying_key : int <<FK>>
+  * route_key : int <<FK>>
+  * order_profile_key : int <<FK>>
+  * outcome_key : int <<FK>>
+  replaces_order_id : bigint  (degenerate, edit chain)
+  -- additive measures --
+  order_count : int  (always 1)
+  leg_count : int
+  fill_count : int
+  ordered_size : decimal
+  filled_size : decimal
+  cancelled_size : decimal
+  ordered_value : decimal  (dollar orders only)
+  filled_notional : decimal
+  commission : decimal
+  -- lag measures --
+  secs_to_live : int  (created_at to live_at)
+  secs_to_first_fill : int
+  secs_to_full_fill : int
+  secs_to_terminal : int
+  -- non-additive --
+  limit_price : decimal
+  avg_fill_price : decimal
+}
+
+entity "fact_fill" as fact_fill <<transaction, optional phase 3>> #FFF2CC {
+  * fill_id : bigint <<PK>>  (order_fill_legs.id)
+  --
+  order_id : bigint  (degenerate, drill-across)
+  * fill_date_key : int <<FK>>
+  * fill_time_key : int <<FK>>
+  * account_key : int <<FK>>
+  * customer_key : int <<FK>>
+  * instrument_key : int <<FK>>  (the leg contract)
+  * underlying_key : int <<FK>>
+  * route_key : int <<FK>>
+  execution_exchange : string
+  leg_action : string
+  fill_seq : int  (1, 2, 3... within the order)
+  -- measures --
+  quantity : decimal
+  fill_price : decimal  (non-additive)
+  notional : decimal
+  fill_pct_of_order : decimal  (non-additive)
+  secs_since_prev_fill : int
+}
+
+entity "fact_start_of_day_balance_snapshot" as fact_sod <<periodic snapshot>> #F8CBAD {
+  * account_key : int <<PK, FK>>
+  * snapshot_date_key : int <<PK, FK>>  (trade date)
+  --
+  * customer_key : int <<FK>>
+  balance_band : string  (<2k ... 1M+)
+  in_margin_call : boolean
+  -- semi-additive measures (whole USD) --
+  net_liquidating_value : bigint
+  cash_balance : bigint
+  equity_buying_power : bigint
+  derivative_buying_power : bigint
+  day_trading_buying_power : bigint
+  maintenance_requirement : bigint
+  maintenance_call_value : bigint
+}
+
+note bottom of fact_sod
+  1 row per account per trade date (BOD snapshot, USD only)
+  SUM across accounts is fine, never across days
+end note
+
+entity "fact_start_of_day_position_snapshot" as fact_sop <<periodic snapshot>> #F8CBAD {
+  * account_key : int <<PK, FK>>
+  * instrument_key : int <<PK, FK>>  (the contract held)
+  * snapshot_date_key : int <<PK, FK>>  (trade date)
+  --
+  * underlying_key : int <<FK>>
+  * customer_key : int <<FK>>
+  quantity_direction : string  (Long / Short)
+  -- semi-additive measures --
+  signed_quantity : decimal  (short = negative)
+  market_value : bigint  (signed mark, whole USD)
+  cost_basis : bigint  (avg open x qty x multiplier)
+  delta : decimal  (position-level; stock = shares)
+  gamma : decimal
+  theta : decimal
+  vega : decimal
+  -- non-additive --
+  average_open_price : decimal
+  mark_price : decimal
+}
+
+note bottom of fact_sop
+  1 row per account per contract per trade date (BOD)
+  Source keeps only ~2 weeks: capture daily from day one
+end note
+
+' ===================== DIMENSIONS =====================
+
+entity "dim_date" as dim_date <<role-playing>> #DEEBF7 {
+  * date_key : int <<PK>>  (20261122)
+  --
+  full_date : date
+  day_of_week : string
+  month : int
+  quarter : int
+  year : int
+  is_trading_day : boolean
+  is_monthly_opex : boolean  (3rd Friday)
+}
+
+entity "dim_time_of_day" as dim_time <<static>> #DEEBF7 {
+  * time_key : int <<PK>>  (minute of day, ET)
+  --
+  hour : int
+  minute : int
+  market_session : string
+  ..Overnight / Pre-market / Regular / After-hours..
+}
+
+entity "dim_account" as dim_account <<SCD2>> #E2F0D9 {
+  * account_key : int <<PK>>
+  --
+  account_number : string  (natural key)
+  account_type_name : string  (Individual, IRA, Entity...)
+  margin_or_cash : string
+  options_level : string
+  day_trader_status : string
+  investment_objective : string
+  risk_tolerance : string
+  is_firm_account : boolean  (proprietary / error)
+  opened_date : date
+  -- Type 1 (overwritten daily, no history) --
+  current_balance : bigint  (net liq, whole USD)
+  balance_band : string
+  ..<2k / 2k-25k / 25k-100k / 100k-1M / 1M+..
+  -- SCD2 --
+  valid_from : date
+  valid_to : date
+  is_current : boolean
+}
+
+entity "dim_customer" as dim_customer <<SCD2>> #E2F0D9 {
+  * customer_key : int <<PK>>
+  --
+  customer_id : bigint  (natural key)
+  citizenship_country : string  (nationality)
+  birth_country : string
+  usa_citizenship_type : string
+  age_band : string  (derived, no DOB)
+  country : string
+  state_region : string
+  employment_status : string
+  stock_experience : string
+  options_experience : string
+  net_worth_band : string
+  customer_since_year : int
+  -- SCD2 --
+  valid_from : date
+  valid_to : date
+  is_current : boolean
+}
+
+entity "dim_instrument" as dim_instrument <<conformed>> #FBE5D6 {
+  * instrument_key : int <<PK>>
+  --
+  symbol : string  (ticker)
+  instrument_type : string  (Equity, Equity Option, Future...)
+  underlying_symbol : string
+  description : string
+  listing_exchange : string  (listed_market)
+  is_etf : boolean
+  is_index : boolean
+  option_type : string  (C / P)
+  strike : decimal
+  expiration_date : date
+  sector : string  (external enrichment)
+  industry : string  (external enrichment)
+}
+
+entity "dim_route" as dim_route <<router + venue>> #FBE5D6 {
+  * route_key : int <<PK>>  (-1 = Not routed)
+  --
+  router_name : string
+  data_center : string  (CH2, NY5)
+  venue_name : string
+  venue_type : string  (Equity, Future, Crypto)
+  venue_mpid : string
+  venue_extended_hours : boolean
+}
+
+entity "dim_order_profile" as dim_profile <<junk>> #EDE7F6 {
+  * order_profile_key : int <<PK>>
+  --
+  order_type : string
+  time_in_force : string
+  price_effect : string  (Debit / Credit)
+  source : string  (client app)
+  complex_type : string  (None, OTO, OCO, OTOCO...)
+  complex_role : string  (trigger, oco-1, oco-2)
+  leg_shape : string  (1 leg, 2 legs, 4 legs, stock+option)
+  is_edit : boolean  (replaces another order)
+  is_automated : boolean
+}
+
+entity "dim_order_outcome" as dim_outcome <<static>> #EDE7F6 {
+  * outcome_key : int <<PK>>
+  --
+  final_status : string  (raw status)
+  outcome : string
+  ..Filled / Partially filled / Cancelled /..
+  ..Replaced by edit / Expired / Rejected /..
+  ..Busted-removed / Working..
+  outcome_group : string
+  ..Executed / Not executed / Replaced / Corrected / Open..
+  reject_stage : string  (Preflight, Venue, n/a)
+  is_terminal : boolean
+}
+
+' ===================== RELATIONSHIPS =====================
+' fact_order star
+dim_date ||--o{ fact_order : "placed / trade / terminal"
+dim_time ||--o{ fact_order : "placed at"
+dim_account ||--o{ fact_order : "placed in"
+dim_customer ||--o{ fact_order : "primary owner"
+fact_order }o--|| dim_instrument : "underlying"
+fact_order }o--|| dim_route : "routed via"
+fact_order }o--|| dim_profile : "how it was placed"
+fact_order }o--|| dim_outcome : "how it ended"
+
+' start-of-day balance snapshot shares account, customer and date
+dim_date ||--o{ fact_sod : "snapshot date"
+dim_account ||--o{ fact_sod : "balance of"
+dim_customer ||--o{ fact_sod : "primary owner"
+fact_order }o.[#C55A11,bold].o| fact_sod : "drill-across\naccount_key + trade_date_key"
+
+' start-of-day position snapshot shares account, customer, instrument and date
+dim_date ||--o{ fact_sop : "snapshot date"
+dim_account ||--o{ fact_sop : "held in"
+dim_customer ||--o{ fact_sop : "primary owner"
+fact_sop }o--|| dim_instrument : "contract + underlying"
+fact_order }o.[#C55A11,bold].o{ fact_sop : "drill-across\naccount + trade date + underlying"
+
+' fact_fill (optional, phase 3) shares the same conformed dimensions
+fact_order ||..o{ fact_fill : "order_id (drill-across)"
+fact_fill }o..|| dim_instrument : "leg contract + underlying"
+fact_fill }o..|| dim_route : "venue"
+dim_date ||..o{ fact_fill : "fill date"
+dim_account ||..o{ fact_fill : ""
+dim_customer ||..o{ fact_fill : ""
+
+legend right
+  |= Colour |= Meaning |
+  |<#FFE699>| core fact |
+  |<#F8CBAD>| start-of-day balance / position snapshots (phase 2) |
+  |<#FFF2CC>| optional fact (phase 3) |
+  |<#DEEBF7>| calendar dimensions |
+  |<#E2F0D9>| who: customer-account-api, SCD2 |
+  |<#FBE5D6>| what / where: instruments + routing |
+  |<#EDE7F6>| order attributes (junk + outcome) |
+  solid line = dimension join (fact_order, snapshots)
+  dotted line = fact_fill (optional, phase 3)
+  <color:#C55A11>**bold orange line**</color> = fact-to-fact drill-across (no FK)
+endlegend
+
+@enduml
